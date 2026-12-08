@@ -112,6 +112,12 @@ filterwarnings = [
     "ignore:.*NVRTC log messages whilst compiling.*:UserWarning",
     # TODO: Remove once https://github.com/NVIDIA/numba-cuda-mlir/issues/477 is resolved
     "ignore:The 'generic' unit for NumPy timedelta is deprecated:DeprecationWarning:numba_cuda_mlir",
+    # The UDF lowerings still register and invoke callbacks as
+    # (lowerer, target, args, kwargs). numba-cuda-mlir reports this at the UDF's
+    # own call site rather than from its own module, so this cannot be scoped by
+    # module. TODO: Remove once the lowerings take the selected signature and
+    # return their result (https://github.com/NVIDIA/numba-cuda-mlir/pull/460).
+    "ignore:Legacy lowering:DeprecationWarning",
 ]
 markers = [
     "spilling: mark benchmark a good candidate to run with `CUDF_SPILL=ON`",
