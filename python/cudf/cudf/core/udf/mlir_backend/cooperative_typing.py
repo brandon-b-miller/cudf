@@ -10,8 +10,13 @@ applied directly to a grouped column are rejected (see below).
 
 from __future__ import annotations
 
+import operator
+
+import numpy as np
 from numba_cuda_mlir.extending import typing_registry as registry
 from numba_cuda_mlir.numba_cuda import types
+from numba_cuda_mlir.numba_cuda.np import numpy_support
+from numba_cuda_mlir.numba_cuda.types.misc import unliteral
 from numba_cuda_mlir.numba_cuda.typing import signature as nb_signature
 from numba_cuda_mlir.numba_cuda.typing.templates import (
     AbstractTemplate,
@@ -241,14 +246,144 @@ class CooperativeArrayAttr(AttributeTemplate):
 
 
 # ---------------------------------------------------------------------------
-# Unsupported operators on grouped columns.
+# Elementwise operators on grouped columns.
 #
-# A JIT GroupBy.apply UDF may only produce scalar reduction results. Applying
-# arithmetic, comparison, bitwise, or unary operators directly to a grouped
-# column (e.g. ``group['x'] + group['y']`` or ``-group['x']``) has no scalar
-# meaning and is rejected with a UDFError, matching the legacy backend. The
-# array-returning operators are intentionally not implemented.
+# Supported binary arithmetic ops (+, -, *, /) on (CooperativeArray,
+# CooperativeArray), (CooperativeArray, scalar), and (scalar, CooperativeArray)
+# and unary ops (-x, +x, np.exp, np.log, np.sqrt) produce new NRT-managed
+# CooperativeArrayType values with NumPy/pandas promoted dtypes. Other
+# arithmetic, comparison, bitwise, and unary operators on grouped columns
+# remain unsupported and raise UDFError.
 # ---------------------------------------------------------------------------
+
+_COOP_BINARY_OPS = (
+    operator.add,
+    operator.sub,
+    operator.mul,
+    operator.truediv,
+)
+_COOP_UNARY_SIGN_OPS = (
+    operator.neg,
+    operator.pos,
+)
+_COOP_UNARY_FLOAT_UFUNCS = (
+    np.exp,
+    np.log,
+    np.sqrt,
+)
+
+
+def _is_numeric_scalar(ty):
+    base = unliteral(ty) if isinstance(ty, types.Literal) else ty
+    return isinstance(base, (types.Integer, types.Float))
+
+
+def _scalar_base_dtype(ty):
+    return unliteral(ty) if isinstance(ty, types.Literal) else ty
+
+
+def _promote_binary_dtypes(op, lhs_dtype, rhs_dtype):
+    if op is operator.truediv:
+        if lhs_dtype == types.float32 and rhs_dtype == types.float32:
+            return types.float32
+        return types.float64
+    lhs_np = numpy_support.as_dtype(lhs_dtype)
+    rhs_np = numpy_support.as_dtype(rhs_dtype)
+    return numpy_support.from_dtype(np.result_type(lhs_np, rhs_np))
+
+
+def _make_coop_binop_template(op):
+    class CoopBinOpTemplate(AbstractTemplate):
+        key = op
+
+        def generic(self, args, kws):
+            if len(args) != 2 or kws:
+                return None
+            if not any(isinstance(a, CooperativeArrayType) for a in args):
+                return None
+            lhs, rhs = args
+            lhs_is_ca = isinstance(lhs, CooperativeArrayType)
+            rhs_is_ca = isinstance(rhs, CooperativeArrayType)
+
+            if lhs_is_ca and rhs_is_ca:
+                CooperativeArrayAttr._require_supported(lhs)
+                CooperativeArrayAttr._require_supported(rhs)
+                lhs_dt, rhs_dt = lhs.dtype, rhs.dtype
+            elif lhs_is_ca and _is_numeric_scalar(rhs):
+                CooperativeArrayAttr._require_supported(lhs)
+                lhs_dt, rhs_dt = lhs.dtype, _scalar_base_dtype(rhs)
+            elif rhs_is_ca and _is_numeric_scalar(lhs):
+                CooperativeArrayAttr._require_supported(rhs)
+                lhs_dt, rhs_dt = _scalar_base_dtype(lhs), rhs.dtype
+            else:
+                fname = getattr(op, "__name__", str(op))
+                sr_err = ", ".join(
+                    "Series" if isinstance(a, CooperativeArrayType) else "scalar"
+                    for a in args
+                )
+                raise UDFError(
+                    f"{fname}({sr_err}) is not supported by JIT GroupBy apply. "
+                    f"Supported features are listed at: {_UDF_DOC_URL}"
+                )
+
+            res_dtype = _promote_binary_dtypes(op, lhs_dt, rhs_dt)
+            if res_dtype not in _SUPPORTED_DTYPES:
+                fname = getattr(op, "__name__", str(op))
+                raise UDFError(
+                    f"{fname} is not supported for ({lhs_dt}, {rhs_dt}) "
+                    f"within JIT GroupBy apply. Supported features are "
+                    f"listed at: {_UDF_DOC_URL}"
+                )
+            return nb_signature(CooperativeArrayType(res_dtype), lhs, rhs)
+
+    return CoopBinOpTemplate
+
+
+def _make_coop_unary_sign_template(op):
+    class CoopUnarySignTemplate(AbstractTemplate):
+        key = op
+
+        def generic(self, args, kws):
+            if len(args) != 1 or kws:
+                return None
+            arg = args[0]
+            if not isinstance(arg, CooperativeArrayType):
+                return None
+            CooperativeArrayAttr._require_supported(arg)
+            return nb_signature(CooperativeArrayType(arg.dtype), arg)
+
+    return CoopUnarySignTemplate
+
+
+def _make_coop_unary_float_ufunc_template(ufunc):
+    class CoopUnaryFloatUfuncTemplate(AbstractTemplate):
+        key = ufunc
+
+        def generic(self, args, kws):
+            if len(args) != 1 or kws:
+                return None
+            arg = args[0]
+            if not isinstance(arg, CooperativeArrayType):
+                return None
+            CooperativeArrayAttr._require_supported(arg)
+            res_dtype = (
+                types.float32 if arg.dtype == types.float32 else types.float64
+            )
+            return nb_signature(CooperativeArrayType(res_dtype), arg)
+
+    return CoopUnaryFloatUfuncTemplate
+
+
+for _op in _COOP_BINARY_OPS:
+    registry.register_global(_op)(_make_coop_binop_template(_op))
+
+for _op in _COOP_UNARY_SIGN_OPS:
+    registry.register_global(_op)(_make_coop_unary_sign_template(_op))
+
+for _ufunc in _COOP_UNARY_FLOAT_UFUNCS:
+    registry.register_global(_ufunc)(
+        _make_coop_unary_float_ufunc_template(_ufunc)
+    )
 
 
 def _make_unsupported_op_template(op):
@@ -270,5 +405,9 @@ def _make_unsupported_op_template(op):
     return UnsupportedCoopOpTemplate
 
 
+_SUPPORTED_COOP_OPS = frozenset((*_COOP_BINARY_OPS, *_COOP_UNARY_SIGN_OPS))
+
 for _op in (*arith_ops, *comparison_ops, *bitwise_ops, *unary_ops):
+    if _op in _SUPPORTED_COOP_OPS:
+        continue
     registry.register_global(_op)(_make_unsupported_op_template(_op))

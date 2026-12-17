@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2018-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import operator
 import textwrap
 from functools import partial
 
@@ -456,7 +457,9 @@ def test_groupby_apply_jit_correlation_zero_variance(dtype):
         run_groupby_apply_jit_test(data, func, ["a"])
 
 
-@pytest.mark.parametrize("op", unary_ops)
+@pytest.mark.parametrize(
+    "op", [op for op in unary_ops if op not in (operator.neg, operator.pos)]
+)
 def test_groupby_apply_jit_invalid_unary_ops_error(groupby_jit_data_small, op):
     keys = ["key1"]
 
@@ -470,7 +473,14 @@ def test_groupby_apply_jit_invalid_unary_ops_error(groupby_jit_data_small, op):
         run_groupby_apply_jit_test(groupby_jit_data_small, func, keys)
 
 
-@pytest.mark.parametrize("op", arith_ops + comparison_ops)
+@pytest.mark.parametrize(
+    "op",
+    [
+        op
+        for op in arith_ops + comparison_ops
+        if op not in (operator.add, operator.sub, operator.mul, operator.truediv)
+    ],
+)
 def test_groupby_apply_jit_invalid_binary_ops_error(
     groupby_jit_data_small, op
 ):
@@ -484,6 +494,188 @@ def test_groupby_apply_jit_invalid_binary_ops_error(
         match=f"{op.__name__}\\(Series, Series\\) is not supported",
     ):
         run_groupby_apply_jit_test(groupby_jit_data_small, func, keys)
+
+
+def test_groupby_apply_jit_return_series_error(groupby_jit_data_small):
+    def func(group):
+        return group["val1"] + group["val2"]
+
+    with pytest.raises(
+        UDFError,
+        match=r"JIT GroupBy.apply\(\) does not support returning a Series\.",
+    ):
+        run_groupby_apply_jit_test(groupby_jit_data_small, func, ["key1"])
+
+
+@pytest.mark.parametrize(
+    "lhs_dtype",
+    SUPPORTED_GROUPBY_NUMPY_TYPES,
+    ids=[str(t) for t in SUPPORTED_GROUPBY_NUMPY_TYPES],
+)
+@pytest.mark.parametrize(
+    "rhs_dtype",
+    SUPPORTED_GROUPBY_NUMPY_TYPES,
+    ids=[str(t) for t in SUPPORTED_GROUPBY_NUMPY_TYPES],
+)
+def test_groupby_apply_jit_add_sum(lhs_dtype, rhs_dtype, groupby_jit_datasets):
+    def func(group):
+        return (group["val1"] + group["val2"]).sum()
+
+    for dataset_name in ("small", "large"):
+        data = groupby_jit_datasets[dataset_name].copy(deep=True)
+        data["val1"] = data["val1"].astype(lhs_dtype)
+        data["val2"] = data["val2"].astype(rhs_dtype)
+        run_groupby_apply_jit_test(data, func, ["key1"])
+
+
+@pytest.mark.parametrize(
+    "reduction", ["sum", "mean", "min", "max", "std", "var", "idxmin", "idxmax"]
+)
+def test_groupby_apply_jit_add_reductions(reduction, groupby_jit_data_small):
+    data = groupby_jit_data_small.copy(deep=True)
+    data["val1"] = data["val1"].astype("float64")
+    data["val2"] = data["val2"].astype("float64")
+
+    funcstr = textwrap.dedent(
+        f"""
+        def func(group):
+            return (group["val1"] + group["val2"]).{reduction}()
+        """
+    )
+    lcl = {}
+    exec(funcstr, lcl)
+    run_groupby_apply_jit_test(data, lcl["func"], ["key1"])
+
+
+def test_groupby_apply_jit_add_nrt_lifecycle():
+    from numba_cuda_mlir.memory_management.rtsys import rtsys
+
+    rtsys.ensure_initialized()
+    rtsys.memsys_enable_stats()
+
+    rng = np.random.default_rng(7)
+    sizes = [1, 31, 32, 33, 255, 256, 257, 1025]
+    keys = np.concatenate(
+        [np.full(s, i, dtype=np.int64) for i, s in enumerate(sizes)]
+    )
+    n = len(keys)
+    df = cudf.DataFrame(
+        {
+            "k": keys,
+            "a": rng.integers(-50, 50, n, dtype=np.int64),
+            "b": rng.integers(-50, 50, n, dtype=np.int64),
+            "c": rng.integers(-50, 50, n, dtype=np.int64),
+        }
+    )
+    pdf = df.to_pandas()
+
+    def chained(group):
+        return (group["a"] + group["b"] + group["c"]).sum()
+
+    def reused(group):
+        tmp = group["a"] + group["b"]
+        return tmp.sum() + tmp.mean()
+
+    def branching_and_loop(group):
+        x = group["a"] + group["b"]
+        for _ in range(3):
+            x = x + group["c"]
+        if group["a"].mean() > 0:
+            y = x + group["b"]
+        else:
+            y = x + group["c"]
+        return y.sum()
+
+    for func, expected_per_group in (
+        (chained, 2),
+        (reused, 1),
+        (branching_and_loop, 5),
+    ):
+        before = rtsys.get_allocation_stats()
+        got = df.groupby("k").apply(func, engine="jit")
+        after = rtsys.get_allocation_stats()
+        expect = pdf.groupby("k").apply(func, include_groups=False)
+        assert_groupby_results_equal(got, expect)
+
+        assert after.alloc - before.alloc == after.free - before.free
+        assert after.mi_alloc - before.mi_alloc == after.mi_free - before.mi_free
+        assert (
+            after.mi_alloc - before.mi_alloc == len(sizes) * expected_per_group
+        )
+
+
+@pytest.mark.parametrize("dtype", ["uint8", "str"])
+def test_groupby_apply_jit_add_unsupported_dtype(dtype):
+    df = cudf.DataFrame({"k": [1, 1, 2, 2], "a": [1, 2, 3, 4], "b": [5, 6, 7, 8]})
+    df["b"] = df["b"].astype(dtype)
+
+    def func(group):
+        return (group["a"] + group["b"]).sum()
+
+    with pytest.raises(UDFError, match="Only columns of the following dtypes"):
+        run_groupby_apply_jit_test(df, func, ["k"])
+
+
+def test_groupby_apply_jit_elementwise_ops_and_scalar():
+    rng = np.random.default_rng(11)
+    df = cudf.DataFrame(
+        {
+            "k": [1, 1, 1, 2, 2, 3, 3, 3, 3],
+            "x": rng.uniform(0.5, 5.0, 9),
+            "y": rng.uniform(0.5, 5.0, 9),
+        }
+    )
+
+    def func(group):
+        a = (2.0 * group["x"] - group["y"] / 3.0) + 1.5
+        b = 1.0 / (1.0 + np.exp(-a))
+        c = np.log(b) + np.sqrt(+group["x"])
+        return c.mean()
+
+    run_groupby_apply_jit_test(df, func, ["k"])
+
+
+def test_groupby_apply_jit_logistic_regression():
+    from numba_cuda_mlir.memory_management.rtsys import rtsys
+
+    rtsys.ensure_initialized()
+    rtsys.memsys_enable_stats()
+
+    rng = np.random.default_rng(42)
+    ngroups = 10
+    rows_per_group = 64
+    n = ngroups * rows_per_group
+    keys = np.repeat(np.arange(ngroups, dtype=np.int64), rows_per_group)
+    x1 = rng.normal(0.0, 1.0, n)
+    x2 = rng.normal(0.0, 1.0, n)
+    y = (rng.random(n) > 0.5).astype(np.float64)
+    df = cudf.DataFrame({"k": keys, "x1": x1, "x2": x2, "y": y})
+
+    def logreg(group):
+        w1 = 0.0
+        w2 = 0.0
+        b = 0.0
+        lr = 0.1
+        for _ in range(50):
+            z = w1 * group["x1"] + w2 * group["x2"] + b
+            p = 1.0 / (1.0 + np.exp(-z))
+            err = p - group["y"]
+            w1 = w1 - lr * (err * group["x1"]).mean()
+            w2 = w2 - lr * (err * group["x2"]).mean()
+            b = b - lr * err.mean()
+        z = w1 * group["x1"] + w2 * group["x2"] + b
+        p = 1.0 / (1.0 + np.exp(-z))
+        return -(
+            group["y"] * np.log(p) + (1.0 - group["y"]) * np.log(1.0 - p)
+        ).mean()
+
+    before = rtsys.get_allocation_stats()
+    run_groupby_apply_jit_test(df, logreg, ["k"])
+    after = rtsys.get_allocation_stats()
+
+    assert after.alloc - before.alloc == after.free - before.free
+    assert after.mi_alloc - before.mi_alloc == after.mi_free - before.mi_free
+    assert after.mi_alloc - before.mi_alloc > 0
 
 
 def test_groupby_apply_jit_no_df_ops(groupby_jit_data_small):
